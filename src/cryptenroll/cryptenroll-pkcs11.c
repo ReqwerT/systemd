@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
 #include "cryptenroll-pkcs11.h"
+#include "fileio.h"
 #include "hexdecoct.h"
 #include "json-util.h"
 #include "memory-util.h"
@@ -34,7 +35,8 @@ static int uri_set_private_class(const char *uri, char **ret_uri) {
 int enroll_pkcs11(
                 struct crypt_device *cd,
                 const struct iovec *volume_key,
-                const char *uri) {
+                const char *uri,
+                const char *public_key_path) {
 
         _cleanup_(erase_and_freep) void *decrypted_key = NULL;
         _cleanup_(erase_and_freep) char *base64_encoded = NULL;
@@ -53,16 +55,50 @@ int enroll_pkcs11(
 
         assert_se(node = crypt_get_device_name(cd));
 
-        r = pkcs11_acquire_public_key(
-                        uri,
-                        "volume enrollment operation",
-                        "drive-harddisk",
-                        "cryptenroll.pkcs11-pin",
-                        /* askpw_flags= */ 0,
-                        &pkey,
-                        /* ret_pin_used= */ NULL);
-        if (r < 0)
-                return r;
+        if (public_key_path) {
+                _cleanup_free_ char *pem = NULL;
+                size_t pem_size = 0;
+
+                r = read_full_file_full(
+                                AT_FDCWD,
+                                public_key_path,
+                                UINT64_MAX,
+                                SIZE_MAX,
+                                READ_FULL_FILE_SECURE|READ_FULL_FILE_WARN_WORLD_READABLE,
+                                NULL,
+                                &pem,
+                                &pem_size);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to read public key PEM '%s': %m", public_key_path);
+
+                r = openssl_pkey_from_pem(pem, pem_size, &pkey);
+                if (r < 0) {
+                        _cleanup_(X509_freep) X509 *cert = NULL;
+
+                        r = openssl_load_x509_certificate(
+                                        OPENSSL_CERTIFICATE_SOURCE_FILE,
+                                        /* certificate_source= */ NULL,
+                                        public_key_path,
+                                        &cert);
+                        if (r < 0)
+                                return log_error_errno(r, "Failed to parse public key PEM or X.509 certificate '%s': %m", public_key_path);
+
+                        pkey = X509_get_pubkey(cert);
+                        if (!pkey)
+                                return log_error_errno(SYNTHETIC_ERRNO(EIO), "Failed to extract public key from X.509 certificate '%s'.", public_key_path);
+                }
+        } else {
+                r = pkcs11_acquire_public_key(
+                                uri,
+                                "volume enrollment operation",
+                                "drive-harddisk",
+                                "cryptenroll.pkcs11-pin",
+                                /* askpw_flags= */ 0,
+                                &pkey,
+                                /* ret_pin_used= */ NULL);
+                if (r < 0)
+                        return r;
+        }
 
         r = pkey_generate_volume_keys(pkey, &decrypted_key, &decrypted_key_size, &saved_key, &saved_key_size);
         if (r < 0)

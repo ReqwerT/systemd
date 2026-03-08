@@ -378,6 +378,17 @@
 
         <xi:include href="version-info.xml" xpointer="v248"/></listitem>
       </varlistentry>
+
+      <varlistentry>
+        <term><option>--pkcs11-public-key=<replaceable>PATH</replaceable></option></term>
+
+        <listitem><para>Use a PEM-encoded public key (or X.509 certificate containing a public key)
+        from a file instead of querying the PKCS#11 token at enrollment time. This allows enrollment
+        without the token present, but still requires an explicit
+        <option>--pkcs11-token-uri=</option> that identifies the matching private key on the token.
+        The special values <literal>auto</literal> and <literal>list</literal> are not supported with
+        this option.</para></listitem>
+      </varlistentry>
     </variablelist>
   </refsect1>
 

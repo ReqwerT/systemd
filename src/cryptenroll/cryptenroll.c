@@ -40,6 +40,8 @@ static UnlockType arg_unlock_type = UNLOCK_PASSWORD;
 static char *arg_unlock_fido2_device = NULL;
 static char *arg_unlock_tpm2_device = NULL;
 static char *arg_pkcs11_token_uri = NULL;
+static char *arg_pkcs11_public_key = NULL;
+static bool arg_pkcs11_token_uri_auto = false;
 static char *arg_fido2_device = NULL;
 static char *arg_fido2_salt_file = NULL;
 static bool arg_fido2_parameters_in_header = true;
@@ -73,6 +75,7 @@ STATIC_DESTRUCTOR_REGISTER(arg_unlock_keyfile, freep);
 STATIC_DESTRUCTOR_REGISTER(arg_unlock_fido2_device, freep);
 STATIC_DESTRUCTOR_REGISTER(arg_unlock_tpm2_device, freep);
 STATIC_DESTRUCTOR_REGISTER(arg_pkcs11_token_uri, freep);
+STATIC_DESTRUCTOR_REGISTER(arg_pkcs11_public_key, freep);
 STATIC_DESTRUCTOR_REGISTER(arg_fido2_device, freep);
 STATIC_DESTRUCTOR_REGISTER(arg_fido2_salt_file, freep);
 STATIC_DESTRUCTOR_REGISTER(arg_tpm2_device, freep);
@@ -201,6 +204,8 @@ static int help(void) {
                "\n%3$sPKCS#11 Enrollment:%4$s\n"
                "     --pkcs11-token-uri=URI|auto|list\n"
                "                       Enroll a PKCS#11 security token or list them\n"
+               "     --pkcs11-public-key=PATH\n"
+               "                       Use PEM public key or certificate instead of querying token\n"
                "\n%3$sFIDO2 Enrollment:%4$s\n"
                "     --fido2-device=PATH|auto|list\n"
                "                       Enroll a FIDO2-HMAC security token or list them\n"
@@ -257,6 +262,7 @@ static int parse_argv(int argc, char *argv[]) {
                 ARG_UNLOCK_FIDO2_DEVICE,
                 ARG_UNLOCK_TPM2_DEVICE,
                 ARG_PKCS11_TOKEN_URI,
+                ARG_PKCS11_PUBLIC_KEY,
                 ARG_FIDO2_DEVICE,
                 ARG_FIDO2_SALT_FILE,
                 ARG_FIDO2_PARAMETERS_IN_HEADER,
@@ -287,6 +293,7 @@ static int parse_argv(int argc, char *argv[]) {
                 { "unlock-fido2-device",           required_argument, NULL, ARG_UNLOCK_FIDO2_DEVICE        },
                 { "unlock-tpm2-device",            required_argument, NULL, ARG_UNLOCK_TPM2_DEVICE         },
                 { "pkcs11-token-uri",              required_argument, NULL, ARG_PKCS11_TOKEN_URI           },
+                { "pkcs11-public-key",             required_argument, NULL, ARG_PKCS11_PUBLIC_KEY          },
                 { "fido2-credential-algorithm",    required_argument, NULL, ARG_FIDO2_CRED_ALG             },
                 { "fido2-device",                  required_argument, NULL, ARG_FIDO2_DEVICE               },
                 { "fido2-salt-file",               required_argument, NULL, ARG_FIDO2_SALT_FILE            },
@@ -426,14 +433,16 @@ static int parse_argv(int argc, char *argv[]) {
                         if (streq(optarg, "list"))
                                 return pkcs11_list_tokens();
 
-                        if (arg_enroll_type >= 0 || arg_pkcs11_token_uri)
+                        if ((arg_enroll_type >= 0 && arg_enroll_type != ENROLL_PKCS11) || arg_pkcs11_token_uri || arg_pkcs11_token_uri_auto)
                                 return log_error_errno(SYNTHETIC_ERRNO(EINVAL),
                                                        "Multiple operations specified at once, refusing.");
 
                         if (streq(optarg, "auto")) {
-                                r = pkcs11_find_token_auto(&uri);
-                                if (r < 0)
-                                        return r;
+                                if (arg_pkcs11_public_key)
+                                        return log_error_errno(SYNTHETIC_ERRNO(EINVAL),
+                                                               "--pkcs11-public-key= cannot be combined with --pkcs11-token-uri=auto.");
+
+                                arg_pkcs11_token_uri_auto = true;
                         } else {
                                 if (!pkcs11_uri_valid(optarg))
                                         return log_error_errno(SYNTHETIC_ERRNO(EINVAL), "Not a valid PKCS#11 URI: %s", optarg);
@@ -441,12 +450,25 @@ static int parse_argv(int argc, char *argv[]) {
                                 uri = strdup(optarg);
                                 if (!uri)
                                         return log_oom();
+
+                                arg_pkcs11_token_uri = TAKE_PTR(uri);
                         }
 
                         arg_enroll_type = ENROLL_PKCS11;
-                        arg_pkcs11_token_uri = TAKE_PTR(uri);
                         break;
                 }
+
+                case ARG_PKCS11_PUBLIC_KEY:
+                        if ((arg_enroll_type >= 0 && arg_enroll_type != ENROLL_PKCS11) || arg_pkcs11_public_key)
+                                return log_error_errno(SYNTHETIC_ERRNO(EINVAL),
+                                                       "Multiple operations specified at once, refusing.");
+
+                        r = parse_path_argument(optarg, /* suppress_root= */ false, &arg_pkcs11_public_key);
+                        if (r < 0)
+                                return r;
+
+                        arg_enroll_type = ENROLL_PKCS11;
+                        break;
 
                 case ARG_FIDO2_CRED_ALG:
                         r = parse_fido2_algorithm(optarg, &arg_fido2_cred_alg);
@@ -664,6 +686,23 @@ static int parse_argv(int argc, char *argv[]) {
                         return r;
         }
 
+        if (arg_enroll_type == ENROLL_PKCS11) {
+                if (arg_pkcs11_public_key) {
+                        if (!arg_pkcs11_token_uri)
+                                return log_error_errno(SYNTHETIC_ERRNO(EINVAL),
+                                                       "--pkcs11-public-key= requires --pkcs11-token-uri=URI.");
+                        if (arg_pkcs11_token_uri_auto)
+                                return log_error_errno(SYNTHETIC_ERRNO(EINVAL),
+                                                       "--pkcs11-public-key= cannot be combined with --pkcs11-token-uri=auto.");
+                }
+
+                if (arg_pkcs11_token_uri_auto) {
+                        r = pkcs11_find_token_auto(&arg_pkcs11_token_uri);
+                        if (r < 0)
+                                return r;
+                }
+        }
+
         if (arg_enroll_type == ENROLL_FIDO2) {
 
                 if (arg_unlock_type == UNLOCK_FIDO2 && !(arg_fido2_device && arg_unlock_fido2_device))
@@ -879,7 +918,7 @@ static int run(int argc, char *argv[]) {
                 break;
 
         case ENROLL_PKCS11:
-                slot = enroll_pkcs11(cd, &vk, arg_pkcs11_token_uri);
+                slot = enroll_pkcs11(cd, &vk, arg_pkcs11_token_uri, arg_pkcs11_public_key);
                 break;
 
         case ENROLL_FIDO2:
